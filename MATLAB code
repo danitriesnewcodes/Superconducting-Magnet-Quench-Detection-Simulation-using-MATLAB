@@ -1,0 +1,738 @@
+
+%% SUPERCONDUCTING MAGNET QUENCH DETECTION SIMULATION
+% Research project: Noise-Resilient Quench Detection
+% Application: Superconducting Particle Accelerator Magnets
+% Author: Dishani Gupta Bhaya
+%
+% Detection methods:
+% 1. Fixed Threshold Detection
+% 2. Moving Average Detection
+% 3. Noise-Adaptive Threshold Detection
+
+clear;
+clc;
+close all;
+
+rng(42);
+
+%% 1. SYSTEM PARAMETERS
+
+p.L = 0.5;              % Magnet inductance (H)
+p.I = 1000;             % Operating current (A)
+p.Rmax = 0.02;          % Maximum quench resistance (Ohm)
+p.tau = 1.2;            % Resistance growth time constant (s)
+p.tq = 5;               % Quench initiation time (s)
+p.dt = 0.001;           % Sampling interval (s)
+p.T = 12;               % Total simulation time (s)
+p.threshold = 0.1;      % Detection threshold (V)
+p.Rdump = 0.2;          % Dump resistance (Ohm)
+p.window = 30;          % Moving average window
+p.persist = 10;         % Consecutive detection samples
+p.calEnd = 1.8;         % Calibration end time (s)
+p.arm = 2;              % Detector activation time (s)
+p.switchDelay = 0.02;   % Protection switching delay (s)
+
+t = (0:p.dt:p.T)';
+N = numel(t);
+
+names = {
+    'Fixed threshold', ...
+    'Moving average', ...
+    'Adaptive threshold'
+};
+
+noiseLevels = [0.01 0.05 0.1 0.2 0.4];
+
+trials = 40;
+
+%% 2. INITIAL MAGNET ENERGY
+
+initialEnergy = 0.5 * p.L * p.I^2;
+
+fprintf('\n========================================\n');
+fprintf('SUPERCONDUCTING MAGNET QUENCH SIMULATION\n');
+fprintf('========================================\n');
+
+fprintf('Magnet inductance: %.2f H\n', p.L);
+fprintf('Operating current: %.2f A\n', p.I);
+fprintf('Stored magnetic energy: %.2f kJ\n', ...
+    initialEnergy / 1000);
+fprintf('Quench initiation time: %.2f s\n', p.tq);
+
+%% 3. MAGNET CURRENT MODELLING
+
+% Current ramp followed by steady-state operation.
+% A normal electrical transient is introduced at 3.5 s.
+
+i = p.I * min(t / 1.5, 1) ...
+    + 15 * exp(-((t - 3.5) / 0.12).^2);
+
+% Analytical derivative of current
+
+didt = p.I / 1.5 * (t < 1.5) ...
+    - 30 * (t - 3.5) / 0.12^2 ...
+    .* exp(-((t - 3.5) / 0.12).^2);
+
+%% 4. QUENCH RESISTANCE MODELLING
+
+% Resistance is zero before the quench.
+% Resistance increases exponentially after the quench.
+
+R = p.Rmax * ...
+    (1 - exp(-max(t - p.tq, 0) / p.tau));
+
+%% 5. TERMINAL VOLTAGE AND ELECTRICAL NOISE
+
+% Magnet voltage:
+% V = L(di/dt) + I*R
+
+inductiveVoltage = p.L * didt;
+
+resistiveVoltage = i .* R;
+
+% Normal electrical pickup transient
+
+pickup = 0.22 * ...
+    exp(-((t - 3.5) / 0.004).^2);
+
+% Gaussian electrical noise
+
+noise = 0.1 * randn(N, 1);
+
+% Measured terminal voltage
+
+v = inductiveVoltage ...
+    + resistiveVoltage ...
+    + pickup ...
+    + noise;
+
+%% 6. INDUCTIVE VOLTAGE COMPENSATION
+
+% Remove the inductive component from measured voltage.
+% The remaining voltage contains the quench signature,
+% electrical noise and pickup disturbances.
+
+res = v - p.L * didt;
+
+%% 7. QUENCH DETECTION
+
+[signals, limits, idx] = detect(res, t, p);
+
+lat = nan(3, 1);
+trip = nan(3, 1);
+energy = nan(3, 1);
+falseAlarm = false(3, 1);
+
+for m = 1:3
+
+    if ~isnan(idx(m))
+
+        trip(m) = t(idx(m));
+
+        falseAlarm(m) = trip(m) < p.tq;
+
+        if ~falseAlarm(m)
+
+            lat(m) = 1000 * ...
+                (trip(m) - p.tq);
+
+        end
+
+    end
+
+end
+
+%% 8. DISPLAY DETECTION RESULTS
+
+fprintf('\nQUENCH DETECTION RESULTS\n');
+fprintf('----------------------------------------\n');
+
+for m = 1:3
+
+    fprintf('\nMethod: %s\n', names{m});
+
+    if isnan(trip(m))
+
+        fprintf('Status: Quench not detected\n');
+
+    elseif falseAlarm(m)
+
+        fprintf('Status: False alarm\n');
+        fprintf('Trip time: %.4f s\n', trip(m));
+
+    else
+
+        fprintf('Status: Quench detected\n');
+        fprintf('Trip time: %.4f s\n', trip(m));
+        fprintf('Detection latency: %.2f ms\n', lat(m));
+
+    end
+
+end
+
+%% 9. AUTOMATIC MAGNET PROTECTION
+
+% Before protection:
+% The ideal current supply maintains reference current.
+%
+% After protection:
+% The power supply is disconnected.
+% Current decays through the magnet and dump resistor.
+%
+% L(di/dt) + (Rq + Rdump)*I = 0
+
+Ip = zeros(N, 3);
+Eq = zeros(N, 3);
+Ed = zeros(N, 3);
+Vp = zeros(N, 3);
+
+for m = 1:3
+
+    Ip(1, m) = i(1);
+
+    for k = 2:N
+
+        active = ~isnan(trip(m)) && ...
+            t(k-1) >= trip(m) + p.switchDelay;
+
+        if active
+
+            % Exponential current decay
+
+            Ip(k, m) = Ip(k-1, m) * ...
+                exp(-(R(k-1) + p.Rdump) ...
+                * p.dt / p.L);
+
+            % Magnet terminal voltage during discharge
+
+            Vp(k, m) = -p.Rdump * Ip(k, m);
+
+        else
+
+            % Normal power supply operation
+
+            Ip(k, m) = i(k);
+
+            Vp(k, m) = p.L * didt(k) ...
+                + i(k) * R(k);
+
+        end
+
+        % Energy dissipated inside the magnet
+
+        Eq(k, m) = Eq(k-1, m) ...
+            + p.dt * Ip(k-1, m)^2 * R(k-1);
+
+        % Energy extracted through the dump resistor
+
+        Ed(k, m) = Ed(k-1, m) ...
+            + p.dt * Ip(k-1, m)^2 ...
+            * p.Rdump * active;
+
+    end
+
+    energy(m) = Eq(end, m);
+
+end
+
+%% 10. CREATE OUTPUT DIRECTORY
+
+out = fullfile(pwd, 'quench_results');
+
+if ~exist(out, 'dir')
+
+    mkdir(out);
+
+end
+
+%% 11. GENERATE PERFORMANCE TABLE
+
+summary = table( ...
+    names', ...
+    trip, ...
+    lat, ...
+    falseAlarm, ...
+    energy, ...
+    Ed(end, :)', ...
+    'VariableNames', { ...
+    'Method', ...
+    'Trip_s', ...
+    'Latency_ms', ...
+    'FalseAlarm', ...
+    'QuenchEnergy_J', ...
+    'DumpEnergy_J'});
+
+disp(summary);
+
+writetable(summary, ...
+    fullfile(out, 'single_run.csv'));
+
+%% 12. FIGURE 1: MAGNET AND QUENCH DETECTION
+
+figure('Name', 'Magnet and Quench Detection', ...
+    'NumberTitle', 'off', ...
+    'Color', 'w');
+
+subplot(3, 1, 1);
+
+plot(t, R, 'LineWidth', 1.5);
+
+xline(p.tq, '--r', 'Quench initiation');
+
+ylabel('Resistance (Ohm)');
+title('Superconducting Magnet Resistance');
+grid on;
+
+subplot(3, 1, 2);
+
+plot(t, v, 'LineWidth', 1.2);
+
+hold on;
+
+plot(t, p.L * didt, '--', ...
+    'LineWidth', 1.2);
+
+ylabel('Voltage (V)');
+title('Measured and Inductive Voltage');
+
+legend('Measured voltage', ...
+    'Inductive voltage');
+
+grid on;
+
+subplot(3, 1, 3);
+
+plot(t, res, ...
+    'Color', [0.7 0.7 0.7]);
+
+hold on;
+
+plot(t, signals(:, 2:3), ...
+    'LineWidth', 1.2);
+
+plot(t, limits(:, 3), ...
+    'k--', 'LineWidth', 1.2);
+
+xline(p.tq);
+
+ylim([-0.8 2]);
+
+xlabel('Time (s)');
+ylabel('Residual voltage (V)');
+title('Quench Detection Signal Comparison');
+
+legend('Raw signal', ...
+    'Moving average', ...
+    'Adaptive input', ...
+    'Adaptive threshold', ...
+    'Quench initiation');
+
+grid on;
+
+saveas(gcf, fullfile(out, 'detection.png'));
+
+%% 13. FIGURE 2: MAGNET PROTECTION
+
+figure('Name', 'Magnet Protection System', ...
+    'NumberTitle', 'off', ...
+    'Color', 'w');
+
+subplot(3, 1, 1);
+
+plot(t, Ip, 'LineWidth', 1.5);
+
+ylabel('Current (A)');
+title('Magnet Current After Protection');
+
+legend(names);
+
+grid on;
+
+subplot(3, 1, 2);
+
+plot(t, Eq / 1000, 'LineWidth', 1.5);
+
+ylabel('Quench energy (kJ)');
+title('Energy Dissipated Inside Magnet');
+
+grid on;
+
+subplot(3, 1, 3);
+
+plot(t, Ed / 1000, 'LineWidth', 1.5);
+
+ylabel('Dump energy (kJ)');
+xlabel('Time (s)');
+title('Energy Extracted Through Dump Resistor');
+
+grid on;
+
+saveas(gcf, fullfile(out, 'protection.png'));
+
+%% 14. MONTE CARLO SIMULATION
+
+% Evaluate the detection algorithms at different
+% electrical noise levels.
+%
+% Each noise level contains 40 paired healthy
+% and quench simulations.
+
+fprintf('\nRunning Monte Carlo simulation...\n');
+
+rows = [];
+
+for s = noiseLevels
+
+    fa = zeros(1, 3);
+    miss = zeros(1, 3);
+    early = zeros(1, 3);
+
+    delays = nan(trials, 3);
+
+    fprintf('Testing noise level: %.2f V\n', s);
+
+    for j = 1:trials
+
+        % Generate random electrical noise
+
+        noise = s * randn(N, 1) + pickup;
+
+        % Healthy magnet condition
+
+        [~, ~, a] = detect(noise, t, p);
+
+        % Quench condition
+
+        [~, ~, b] = detect( ...
+            noise + i .* R, t, p);
+
+        % Count healthy-condition false alarms
+
+        fa = fa + ~isnan(a);
+
+        for m = 1:3
+
+            if isnan(b(m))
+
+                % Missed quench detection
+
+                miss(m) = miss(m) + 1;
+
+            elseif t(b(m)) < p.tq
+
+                % Incorrect early protection trip
+
+                early(m) = early(m) + 1;
+
+            else
+
+                % Valid quench detection latency
+
+                delays(j, m) = 1000 * ...
+                    (t(b(m)) - p.tq);
+
+            end
+
+        end
+
+    end
+
+    for m = 1:3
+
+        d = delays(:, m);
+
+        d = d(~isnan(d));
+
+        rows = [rows; ...
+            s, ...
+            m, ...
+            100 * fa(m) / trials, ...
+            100 * miss(m) / trials, ...
+            100 * early(m) / trials, ...
+            mean(d), ...
+            numel(d)]; %#ok<AGROW>
+
+    end
+
+end
+
+%% 15. MONTE CARLO PERFORMANCE TABLE
+
+results = array2table(rows, ...
+    'VariableNames', { ...
+    'NoiseStd_V', ...
+    'MethodID', ...
+    'HealthyFalseAlarm_pct', ...
+    'Miss_pct', ...
+    'EarlyTrip_pct', ...
+    'MeanLatency_ms', ...
+    'ValidDetections'});
+
+results.Method = reshape( ...
+    names(results.MethodID), [], 1);
+
+fprintf('\nMONTE CARLO PERFORMANCE RESULTS\n');
+
+disp(results);
+
+writetable(results, ...
+    fullfile(out, 'monte_carlo.csv'));
+
+%% 16. FIGURE 3: NOISE ROBUSTNESS COMPARISON
+
+figure('Name', 'Noise Robustness Analysis', ...
+    'NumberTitle', 'off', ...
+    'Color', 'w');
+
+for m = 1:3
+
+    a = rows(rows(:, 2) == m, :);
+
+    subplot(2, 1, 1);
+
+    hold on;
+
+    plot(a(:, 1), a(:, 3), '-o', ...
+        'LineWidth', 1.5, ...
+        'MarkerSize', 6);
+
+    subplot(2, 1, 2);
+
+    hold on;
+
+    plot(a(:, 1), a(:, 6), '-o', ...
+        'LineWidth', 1.5, ...
+        'MarkerSize', 6);
+
+end
+
+subplot(2, 1, 1);
+
+ylabel('False alarms (%)');
+xlabel('Noise standard deviation (V)');
+title('False Alarm Rate Comparison');
+
+legend(names);
+
+grid on;
+
+subplot(2, 1, 2);
+
+ylabel('Mean valid latency (ms)');
+xlabel('Noise standard deviation (V)');
+title('Detection Latency Comparison');
+
+legend(names);
+
+grid on;
+
+saveas(gcf, ...
+    fullfile(out, 'noise_comparison.png'));
+
+%% 17. ADDITIONAL ELECTRICAL AND ENERGY ANALYSIS
+
+% Resistive heating without protection
+
+P_unprotected = i.^2 .* R;
+
+% Resistive heating with protection
+
+P_protected = Ip.^2 .* R;
+
+% Energy deposited without protection
+
+E_unprotected = cumtrapz(t, P_unprotected);
+
+% Remaining magnetic energy
+
+E_magnetic = 0.5 * p.L * Ip.^2;
+
+figure('Name', 'Electrical and Energy Analysis', ...
+    'NumberTitle', 'off', ...
+    'Color', 'w');
+
+subplot(3, 1, 1);
+
+plot(t, P_unprotected / 1000, ...
+    'k--', 'LineWidth', 1.5);
+
+hold on;
+
+plot(t, P_protected / 1000, ...
+    'LineWidth', 1.5);
+
+ylabel('Heating power (kW)');
+title('Resistive Heating Comparison');
+
+legend([{'Unprotected'}, names]);
+
+grid on;
+
+subplot(3, 1, 2);
+
+plot(t, E_unprotected / 1000, ...
+    'k--', 'LineWidth', 1.5);
+
+hold on;
+
+plot(t, Eq / 1000, ...
+    'LineWidth', 1.5);
+
+ylabel('Energy (kJ)');
+title('Protected vs Unprotected Energy');
+
+legend([{'Unprotected'}, names]);
+
+grid on;
+
+subplot(3, 1, 3);
+
+plot(t, E_magnetic / 1000, ...
+    'LineWidth', 1.5);
+
+xlabel('Time (s)');
+ylabel('Magnetic energy (kJ)');
+title('Remaining Stored Magnetic Energy');
+
+legend(names);
+
+grid on;
+
+saveas(gcf, ...
+    fullfile(out, 'energy_analysis.png'));
+
+%% 18. ENERGY PROTECTION EFFICIENCY
+
+fprintf('\nENERGY PROTECTION ANALYSIS\n');
+fprintf('----------------------------------------\n');
+
+fprintf('Unprotected quench energy: %.2f kJ\n', ...
+    E_unprotected(end) / 1000);
+
+for m = 1:3
+
+    reduction = 100 * ...
+        (1 - Eq(end, m) / E_unprotected(end));
+
+    fprintf('\nMethod: %s\n', names{m});
+
+    fprintf('Magnet energy dissipation: %.2f kJ\n', ...
+        Eq(end, m) / 1000);
+
+    fprintf('Dump resistor energy: %.2f kJ\n', ...
+        Ed(end, m) / 1000);
+
+    fprintf('Quench energy reduction: %.2f %%\n', ...
+        reduction);
+
+end
+
+%% 19. SAVE SIMULATION DATA
+
+save(fullfile(out, 'simulation.mat'), ...
+    'p', ...
+    't', ...
+    'i', ...
+    'R', ...
+    'v', ...
+    'res', ...
+    'signals', ...
+    'limits', ...
+    'Ip', ...
+    'Eq', ...
+    'Ed', ...
+    'Vp', ...
+    'results', ...
+    'summary', ...
+    'P_unprotected', ...
+    'P_protected', ...
+    'E_unprotected', ...
+    'E_magnetic');
+
+fprintf('\n========================================\n');
+fprintf('SIMULATION COMPLETED SUCCESSFULLY\n');
+fprintf('========================================\n');
+
+fprintf('Results saved in:\n%s\n', out);
+
+%% 20. LOCAL QUENCH DETECTION FUNCTION
+
+function [sig, lim, idx] = detect(res, t, p)
+
+    %% Moving average filtering
+
+    f = filter( ...
+        ones(p.window, 1) / p.window, ...
+        1, res);
+
+    %% Background noise calibration
+
+    cal = f(t >= 0.2 & t <= p.calEnd);
+
+    center = median(cal);
+
+    % Robust standard deviation estimation
+    % using median absolute deviation.
+
+    sigma = 1.4826 * ...
+        median(abs(cal - center));
+
+    %% Detection algorithm signals
+
+    % Column 1: Fixed threshold input
+    % Column 2: Moving average input
+    % Column 3: Noise-adaptive input
+
+    sig = [res, f, f - center];
+
+    %% Detection thresholds
+
+    adaptiveThreshold = max( ...
+        p.threshold, 5 * sigma);
+
+    lim = repmat( ...
+        [p.threshold, ...
+         p.threshold, ...
+         adaptiveThreshold], ...
+         numel(t), 1);
+
+    %% Initialize detection indices
+
+    idx = nan(1, 3);
+
+    %% Persistence-based detection logic
+
+    for m = 1:3
+
+        run = 0;
+
+        for k = 1:numel(t)
+
+            if t(k) >= p.arm && ...
+                    sig(k, m) > lim(k, m)
+
+                run = run + 1;
+
+            else
+
+                run = 0;
+
+            end
+
+            % Trigger protection only when the
+            % threshold is exceeded continuously
+            % for the specified number of samples.
+
+            if run >= p.persist
+
+                idx(m) = k;
+
+                break;
+
+            end
+
+        end
+
+    end
+
+end
